@@ -79,6 +79,9 @@ struct trapframe {
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
 // Per-process state
+#define MLFQ_LEVELS 4
+#define MLFQ_BOOST  64   // boost everyone to level 0 every this many ticks
+
 struct proc {
   struct spinlock lock;
 
@@ -88,6 +91,11 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
+  int runticks;         // timer ticks charged to this process
+  int nsched;           // times scheduler() switched to this process
+  int ctime;            // ticks when the process was created
+  int level;            // MLFQ level, 0 (highest) .. MLFQ_LEVELS-1
+  int used;             // ticks used at the current level
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process

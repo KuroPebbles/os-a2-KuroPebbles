@@ -4,6 +4,7 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "pinfo.h"
 #include "defs.h"
 
 struct cpu cpus[NCPU];
@@ -124,6 +125,15 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+
+  // Fresh counters and MLFQ state; kfork() children get these too.
+  // ticks is read without tickslock: we hold p->lock, and the lock order
+  // is tickslock -> p->lock. Off by one tick is fine here.
+  p->runticks = 0;
+  p->nsched = 0;
+  p->ctime = ticks;
+  p->level = 0;
+  p->used = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -425,6 +435,131 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+// ---- MLFQ ----
+
+static const int mlfq_slice[MLFQ_LEVELS] = {1, 2, 4, 8};
+
+// Slot most recently chosen from each level. Starting at NPROC-1 makes the
+// first scan begin at proc[0]. Shared by all CPUs; races here only affect
+// which RUNNABLE process gets picked, never correctness.
+static int mlfq_cursor[MLFQ_LEVELS] = {NPROC - 1, NPROC - 1, NPROC - 1, NPROC - 1};
+
+// Pick the next process to run. Returns it with p->lock held and its state
+// RUNNABLE, or 0 if nothing is runnable.
+static struct proc *
+mlfq_pick(void)
+{
+  for (int lvl = 0; lvl < MLFQ_LEVELS; lvl++) {
+    int start = mlfq_cursor[lvl];
+    for (int i = 1; i <= NPROC; i++) {
+      int idx = (start + i) % NPROC;
+      struct proc *p = &proc[idx];
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->level == lvl) {
+        mlfq_cursor[lvl] = idx;
+        return p;
+      }
+      release(&p->lock);
+    }
+  }
+  return 0;
+}
+
+// Is some process other than self RUNNABLE at a level above (lower number
+// than) lvl? Takes each p->lock in turn; the caller must hold no p->lock.
+static int
+mlfq_higher_runnable(struct proc *self, int lvl)
+{
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    if (p == self)
+      continue;
+    acquire(&p->lock);
+    int hit = (p->state == RUNNABLE && p->level < lvl);
+    release(&p->lock);
+    if (hit)
+      return 1;
+  }
+  return 0;
+}
+
+// Called on every timer interrupt for the process this CPU was running
+// (from both usertrap() and kerneltrap()). Charges the tick, demotes when
+// the slice is used up, and returns 1 if the process should yield.
+int
+mlfq_tick(struct proc *p)
+{
+  int lvl;
+
+  acquire(&p->lock);
+  p->runticks++;
+  p->used++;
+  if (p->used >= mlfq_slice[p->level]) {
+    // Slice used up: demote (level 3 stays at 3), reset, and yield.
+    if (p->level < MLFQ_LEVELS - 1)
+      p->level++;
+    p->used = 0;
+    release(&p->lock);
+    return 1;
+  }
+  lvl = p->level;
+  release(&p->lock);
+
+  // Slice not used up: yield (keeping used time) only if a higher level has
+  // a RUNNABLE process. Otherwise keep running.
+  if (lvl > 0 && mlfq_higher_runnable(p, lvl))
+    return 1;
+  return 0;
+}
+
+// Priority boost: move every process to level 0 with no time used.
+// Called on CPU 0 from clockintr() with tickslock held, which matches the
+// lock order tickslock -> p->lock.
+void
+mlfq_boost(void)
+{
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    p->level = 0;
+    p->used = 0;
+    release(&p->lock);
+  }
+}
+
+// Copy a struct pinfo for each non-UNUSED process, in proc[] order, to the
+// user array at addr, stopping after max entries. Returns the number copied,
+// or -1 if max < 0 or a copy fails.
+int
+getpinfo(uint64 addr, int max)
+{
+  struct proc *me = myproc();
+  struct pinfo pi;
+  int n = 0;
+
+  if (max < 0)
+    return -1;
+  for (struct proc *p = proc; p < &proc[NPROC] && n < max; p++) {
+    acquire(&p->lock);
+    if (p->state == UNUSED) {
+      release(&p->lock);
+      continue;
+    }
+    pi.pid = p->pid;
+    pi.state = p->state;
+    pi.level = p->level;
+    pi.runticks = p->runticks;
+    pi.nsched = p->nsched;
+    pi.ctime = p->ctime;
+    memmove(pi.name, p->name, sizeof(pi.name));
+    release(&p->lock);
+
+    if (copyout(me->pagetable, me->sz, addr + n * sizeof(pi), (char *)&pi,
+                sizeof(pi)) < 0)
+      return -1;
+    n++;
+  }
+  return n;
+}
+
 void
 scheduler(void)
 {
@@ -441,25 +576,27 @@ scheduler(void)
     intr_on();
     intr_off();
 
+    // MLFQ: run a RUNNABLE process from the highest-priority level that has
+    // one, round-robin in proc[] order within the level. Only one p->lock is
+    // held at a time; the state and level are rechecked under that lock.
     int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
+    p = mlfq_pick();
+    if (p != 0) {
+      // mlfq_pick() returns with p->lock held and p RUNNABLE.
+      // It is the process's job to release its lock and then reacquire it
+      // before jumping back to us.
+      p->state = RUNNING;
+      p->nsched++;
+      c->proc = p;
+      swtch(&c->context, &p->context);
 
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
+      // Don't re-enable interrupts on release.
+      mycpu()->intena = 0;
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
-      }
+      // Process is done running for now.
+      // It should have changed its p->state before coming back.
+      c->proc = 0;
+      found = 1;
       release(&p->lock);
     }
     if (found == 0) {

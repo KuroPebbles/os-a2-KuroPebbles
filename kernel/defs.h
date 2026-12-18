@@ -79,6 +79,9 @@ void            panic(char*) __attribute__((noreturn));
 void            printkinit(void);
 
 // proc.c
+int             mlfq_tick(struct proc *);
+void            mlfq_boost(void);
+int             getpinfo(uint64, int);
 int             cpuid(void);
 void            kexit(int);
 int             kfork(void);
